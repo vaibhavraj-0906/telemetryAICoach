@@ -29,6 +29,7 @@ from telemetry_coach.processing.compare import compare_laps
 from telemetry_coach.processing.pipeline import analyze
 from telemetry_coach.recorder import Recorder
 from telemetry_coach.ui.analysis_panel import AnalysisPanel
+from telemetry_coach.ui.bindings_dialog import BindingsDialog
 from telemetry_coach.ui.live_plot import LiveTelemetryPlot
 from telemetry_coach.ui.session_view import LapDetailView
 
@@ -81,6 +82,10 @@ class RecorderThread(QThread):
         if self._recorder is not None:
             self._recorder.stop()
 
+    def reload_bindings(self) -> None:
+        if self._recorder is not None:
+            self._recorder.update_bindings(BindingMap.load())
+
 
 class MainWindow(QMainWindow):
     def __init__(self, db_path: Path, laps_dir: Path) -> None:
@@ -116,7 +121,12 @@ class MainWindow(QMainWindow):
         self.setCentralWidget(splitter)
 
         self.setStatusBar(QStatusBar())
+        self._current_state = "idle"
         self._update_status("idle")
+
+        settings_menu = self.menuBar().addMenu("&Settings")
+        bindings_action = settings_menu.addAction("Controller Bindings…")
+        bindings_action.triggered.connect(self._open_bindings_dialog)
 
         self._recorder_thread = RecorderThread(db_path, laps_dir)
         self._recorder_thread.frameReceived.connect(self._live_plot.add_frame)
@@ -125,8 +135,23 @@ class MainWindow(QMainWindow):
         self._recorder_thread.errorOccurred.connect(self._on_error)
         self._recorder_thread.start()
 
+    def _open_bindings_dialog(self) -> None:
+        dialog = BindingsDialog(self)
+        dialog.bindingsChanged.connect(self._recorder_thread.reload_bindings)
+        dialog.exec()
+        self._update_status(self._current_state)  # refresh the hint text
+
     def _update_status(self, state: str) -> None:
-        hint = "START = record  ·  BACK = stop  ·  Y = mark lap"
+        self._current_state = state
+        bindings = BindingMap.load()
+        hint = "  ·  ".join(
+            f"{bindings.button_for(action)} = {label}"
+            for action, label in (
+                ("start_recording", "record"),
+                ("stop_recording", "stop"),
+                ("mark_lap", "mark lap"),
+            )
+        )
         self.statusBar().showMessage(f"{state.upper()}  —  {hint}")
 
     def _on_error(self, message: str) -> None:

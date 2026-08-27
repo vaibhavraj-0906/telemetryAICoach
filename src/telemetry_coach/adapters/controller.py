@@ -3,9 +3,17 @@
 SDL2 abstracts gamepads and steering wheels through the same axis/button
 model, so this is also the adapter wheel support extends later - only the
 axis-to-field mapping and a per-device calibration step change.
+
+SDL2's controller API isn't documented as safe to call concurrently from
+multiple threads. Two ControllerAdapter instances now run at once in
+practice - the recorder's, polling on its background thread, and the
+bindings dialog's, polling on the Qt main thread for the live button
+display - so every SDL2 call in this module is serialized behind one
+module-level lock.
 """
 from __future__ import annotations
 
+import threading
 import time
 from typing import Optional
 
@@ -15,6 +23,7 @@ from telemetry_coach.models import StandardFrame
 
 _AXIS_MAX = 32767.0
 _STEER_DEADZONE = 0.05
+_sdl_lock = threading.Lock()
 
 # Button names exposed in StandardFrame.buttons - kept short and semantic
 # rather than SDL's verbose constant names, since these are what
@@ -48,41 +57,45 @@ class ControllerAdapter:
         self._sdl_ready = False
 
     def discover(self) -> bool:
-        self._ensure_sdl_init()
-        sdl2.SDL_GameControllerUpdate()
-        return sdl2.SDL_NumJoysticks() > self._device_index
+        with _sdl_lock:
+            self._ensure_sdl_init()
+            sdl2.SDL_GameControllerUpdate()
+            return sdl2.SDL_NumJoysticks() > self._device_index
 
     def connect(self) -> None:
-        self._ensure_sdl_init()
-        if not sdl2.SDL_IsGameController(self._device_index):
-            raise RuntimeError(
-                f"Device {self._device_index} is not a recognized game "
-                "controller (SDL2 game controller DB has no mapping for it)."
-            )
-        self._handle = sdl2.SDL_GameControllerOpen(self._device_index)
-        if not self._handle:
-            raise RuntimeError(
-                f"Failed to open controller {self._device_index}: "
-                f"{sdl2.SDL_GetError().decode()}"
-            )
+        with _sdl_lock:
+            self._ensure_sdl_init()
+            if not sdl2.SDL_IsGameController(self._device_index):
+                raise RuntimeError(
+                    f"Device {self._device_index} is not a recognized game "
+                    "controller (SDL2 game controller DB has no mapping for it)."
+                )
+            self._handle = sdl2.SDL_GameControllerOpen(self._device_index)
+            if not self._handle:
+                raise RuntimeError(
+                    f"Failed to open controller {self._device_index}: "
+                    f"{sdl2.SDL_GetError().decode()}"
+                )
         self._start_time = time.monotonic()
 
     def read_frame(self) -> Optional[StandardFrame]:
         if self._handle is None or self._start_time is None:
             return None
-        sdl2.SDL_GameControllerUpdate()
 
-        steering = self._axis(sdl2.SDL_CONTROLLER_AXIS_LEFTX)
-        if steering is not None and abs(steering) < _STEER_DEADZONE:
-            steering = 0.0
+        with _sdl_lock:
+            sdl2.SDL_GameControllerUpdate()
 
-        throttle = self._trigger(sdl2.SDL_CONTROLLER_AXIS_TRIGGERRIGHT)
-        brake = self._trigger(sdl2.SDL_CONTROLLER_AXIS_TRIGGERLEFT)
+            steering = self._axis(sdl2.SDL_CONTROLLER_AXIS_LEFTX)
+            if steering is not None and abs(steering) < _STEER_DEADZONE:
+                steering = 0.0
 
-        buttons = {
-            name: bool(sdl2.SDL_GameControllerGetButton(self._handle, code))
-            for name, code in _BUTTON_MAP.items()
-        }
+            throttle = self._trigger(sdl2.SDL_CONTROLLER_AXIS_TRIGGERRIGHT)
+            brake = self._trigger(sdl2.SDL_CONTROLLER_AXIS_TRIGGERLEFT)
+
+            buttons = {
+                name: bool(sdl2.SDL_GameControllerGetButton(self._handle, code))
+                for name, code in _BUTTON_MAP.items()
+            }
 
         return StandardFrame(
             timestamp=time.monotonic() - self._start_time,
@@ -97,9 +110,10 @@ class ControllerAdapter:
         return {"throttle", "brake", "steering"}
 
     def disconnect(self) -> None:
-        if self._handle is not None:
-            sdl2.SDL_GameControllerClose(self._handle)
-            self._handle = None
+        with _sdl_lock:
+            if self._handle is not None:
+                sdl2.SDL_GameControllerClose(self._handle)
+                self._handle = None
         self._start_time = None
 
     def _axis(self, axis: int) -> Optional[float]:

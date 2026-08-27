@@ -97,3 +97,21 @@ def test_holding_a_button_does_not_retrigger(tmp_path: Path) -> None:
 
     state_events = [e for e in events if isinstance(e, str)]
     assert state_events.count("recording") == 1
+
+
+def test_update_bindings_takes_effect_immediately(tmp_path: Path) -> None:
+    frames = [
+        frame(0.0, START=True),  # old binding - should no longer start recording
+        frame(0.1, RB=True),  # new binding - should start recording
+    ]
+    recorder, events = make_recorder(tmp_path, frames)
+
+    rebound = BindingMap.load()
+    rebound.rebind("start_recording", "RB")
+    recorder.update_bindings(rebound)
+
+    recorder.poll_once()  # START press - ignored under the new bindings
+    assert recorder.state == "idle"
+
+    recorder.poll_once()  # RB press - starts recording under the new bindings
+    assert recorder.state == "recording"

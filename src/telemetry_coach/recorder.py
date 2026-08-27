@@ -56,6 +56,13 @@ class Recorder:
     def state(self) -> State:
         return self._state
 
+    def update_bindings(self, bindings: BindingMap) -> None:
+        """Swap in a new binding map without restarting the recorder - lets
+        the bindings dialog take effect immediately. A plain reference
+        reassignment like this is atomic under the GIL, so it's safe to
+        call from a different thread than the one calling poll_once()."""
+        self._bindings = bindings
+
     def start(self) -> None:
         """Connect the adapter. Call before polling."""
         self._adapter.connect()
