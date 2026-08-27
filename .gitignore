@@ -1,0 +1,15 @@
+__pycache__/
+*.pyc
+.venv/
+venv/
+*.egg-info/
+build/
+dist/
+
+# recorded telemetry (local data, not source)
+data/*.sqlite
+data/laps/*.parquet
+
+# editors
+.vscode/
+.idea/
