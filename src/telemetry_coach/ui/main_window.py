@@ -34,6 +34,7 @@ from telemetry_coach.ui.analysis_panel import AnalysisPanel
 from telemetry_coach.ui.bindings_dialog import BindingsDialog
 from telemetry_coach.ui.fastf1_dialog import FastF1CompareDialog
 from telemetry_coach.ui.live_plot import LiveTelemetryPlot
+from telemetry_coach.ui.overlay import OverlayWindow
 from telemetry_coach.ui.session_view import LapDetailView
 
 
@@ -135,12 +136,31 @@ class MainWindow(QMainWindow):
         compare_action = reference_menu.addAction("Compare to F1 Driver…")
         compare_action.triggered.connect(self._open_fastf1_dialog)
 
+        self._overlay = OverlayWindow()
+
+        view_menu = self.menuBar().addMenu("&View")
+        self._show_overlay_action = view_menu.addAction("Show Overlay")
+        self._show_overlay_action.setCheckable(True)
+        self._show_overlay_action.toggled.connect(self._set_overlay_visible)
+        self._lock_overlay_action = view_menu.addAction("Lock Overlay Position")
+        self._lock_overlay_action.setCheckable(True)
+        self._lock_overlay_action.setChecked(self._overlay.is_locked())
+        self._lock_overlay_action.toggled.connect(self._overlay.set_locked)
+        reset_overlay_action = view_menu.addAction("Reset Overlay Position")
+        reset_overlay_action.triggered.connect(self._overlay.reset_position)
+
         self._recorder_thread = RecorderThread(db_path, laps_dir)
         self._recorder_thread.frameReceived.connect(self._live_plot.add_frame)
+        self._recorder_thread.frameReceived.connect(self._overlay.update_frame)
         self._recorder_thread.lapFinalized.connect(self._on_lap_finalized)
+        self._recorder_thread.lapFinalized.connect(lambda *_: self._overlay.lap_finalized())
         self._recorder_thread.stateChanged.connect(self._update_status)
+        self._recorder_thread.stateChanged.connect(self._overlay.update_state)
         self._recorder_thread.errorOccurred.connect(self._on_error)
         self._recorder_thread.start()
+
+    def _set_overlay_visible(self, visible: bool) -> None:
+        self._overlay.setVisible(visible)
 
     def _open_bindings_dialog(self) -> None:
         dialog = BindingsDialog(self)
@@ -211,6 +231,7 @@ class MainWindow(QMainWindow):
             conn.close()
 
     def closeEvent(self, event) -> None:  # noqa: N802 (Qt override)
+        self._overlay.force_close()
         self._recorder_thread.request_stop()
         self._recorder_thread.wait(2000)
         super().closeEvent(event)

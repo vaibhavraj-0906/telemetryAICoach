@@ -1,0 +1,11 @@
+{
+  "x": 60,
+  "y": 60,
+  "locked": false,
+  "visible": {
+    "status": true,
+    "steering": true,
+    "throttle": true,
+    "brake": true
+  }
+}
