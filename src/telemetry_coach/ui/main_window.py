@@ -8,6 +8,7 @@ never touches the database directly, it only reacts to signals.
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Optional
 
 from PySide6.QtCore import QThread, Signal
 from PySide6.QtWidgets import (
@@ -27,9 +28,11 @@ from telemetry_coach.adapters.controller import ControllerAdapter
 from telemetry_coach.bindings import BindingMap
 from telemetry_coach.processing.compare import compare_laps
 from telemetry_coach.processing.pipeline import analyze
+from telemetry_coach.processing.style import StyleVector, extract_style
 from telemetry_coach.recorder import Recorder
 from telemetry_coach.ui.analysis_panel import AnalysisPanel
 from telemetry_coach.ui.bindings_dialog import BindingsDialog
+from telemetry_coach.ui.fastf1_dialog import FastF1CompareDialog
 from telemetry_coach.ui.live_plot import LiveTelemetryPlot
 from telemetry_coach.ui.session_view import LapDetailView
 
@@ -128,6 +131,10 @@ class MainWindow(QMainWindow):
         bindings_action = settings_menu.addAction("Controller Bindings…")
         bindings_action.triggered.connect(self._open_bindings_dialog)
 
+        reference_menu = self.menuBar().addMenu("&Reference")
+        compare_action = reference_menu.addAction("Compare to F1 Driver…")
+        compare_action.triggered.connect(self._open_fastf1_dialog)
+
         self._recorder_thread = RecorderThread(db_path, laps_dir)
         self._recorder_thread.frameReceived.connect(self._live_plot.add_frame)
         self._recorder_thread.lapFinalized.connect(self._on_lap_finalized)
@@ -153,6 +160,20 @@ class MainWindow(QMainWindow):
             )
         )
         self.statusBar().showMessage(f"{state.upper()}  —  {hint}")
+
+    def _open_fastf1_dialog(self) -> None:
+        dialog = FastF1CompareDialog(self._db_path, self._current_session_style, self)
+        dialog.exec()
+
+    def _current_session_style(self) -> Optional[StyleVector]:
+        """Aggregate style across every lap currently listed for this
+        session - what the FastF1 comparison treats as "your" driving."""
+        lap_features = []
+        for i in range(self._lap_list.count()):
+            frames_path = Path(self._lap_list.item(i).data(1000))
+            _, features = analyze(storage.read_frames(frames_path))
+            lap_features.append(features)
+        return extract_style(lap_features) if lap_features else None
 
     def _on_error(self, message: str) -> None:
         self.statusBar().showMessage(f"ERROR: {message}")

@@ -5,9 +5,10 @@ Frames never touch SQL - at even modest polling rates that table would
 dominate the database and slow every metadata query. SQLite only ever
 holds small, queryable rows; Parquet holds the wide time-series payload.
 
-This schema is intentionally minimal for the controller-only MVP: just
-Sessions and Laps. Tracks/Cars/DriverProfiles/ReferenceDrivers get added
-once a game adapter or FastF1 integration actually populates them - adding
+This schema stays minimal: Sessions and Laps for the controller MVP,
+ReferenceDrivers now that FastF1 integration populates it (see
+reference/fastf1_source.py). Tracks/Cars/DriverProfiles still wait for a
+game adapter or a real user-side profile feature to need them - adding
 empty tables ahead of that need is exactly the kind of speculative
 structure this project is trying to avoid.
 """
@@ -40,6 +41,17 @@ CREATE TABLE IF NOT EXISTS laps (
     duration_ms INTEGER,
     frame_count INTEGER,
     frames_path TEXT
+);
+
+CREATE TABLE IF NOT EXISTS reference_drivers (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    driver_code TEXT NOT NULL,
+    year INTEGER NOT NULL,
+    event TEXT NOT NULL,
+    session_type TEXT NOT NULL,
+    computed_at TEXT NOT NULL,
+    style_vector_json TEXT NOT NULL,
+    UNIQUE(driver_code, year, event, session_type)
 );
 """
 
@@ -117,6 +129,49 @@ def best_lap_in_session(
         "AND duration_ms IS NOT NULL ORDER BY duration_ms ASC LIMIT 1",
         (session_id, exclude_lap_id),
     ).fetchone()
+
+
+def save_reference_driver(
+    conn: sqlite3.Connection,
+    driver_code: str,
+    year: int,
+    event: str,
+    session_type: str,
+    style_vector: dict,
+    computed_at: str,
+) -> None:
+    """Cache a computed style vector so the app never re-runs the FastF1
+    ETL for the same driver/session twice - that ETL hits the network on
+    a cold cache and takes seconds even warm, so it must never run during
+    a live comparison."""
+    conn.execute(
+        "INSERT INTO reference_drivers "
+        "(driver_code, year, event, session_type, computed_at, style_vector_json) "
+        "VALUES (?, ?, ?, ?, ?, ?) "
+        "ON CONFLICT(driver_code, year, event, session_type) DO UPDATE SET "
+        "computed_at = excluded.computed_at, "
+        "style_vector_json = excluded.style_vector_json",
+        (driver_code, year, event, session_type, computed_at, json.dumps(style_vector)),
+    )
+    conn.commit()
+
+
+def get_reference_driver(
+    conn: sqlite3.Connection, driver_code: str, year: int, event: str, session_type: str
+) -> Optional[sqlite3.Row]:
+    conn.row_factory = sqlite3.Row
+    return conn.execute(
+        "SELECT * FROM reference_drivers "
+        "WHERE driver_code = ? AND year = ? AND event = ? AND session_type = ?",
+        (driver_code, year, event, session_type),
+    ).fetchone()
+
+
+def list_reference_drivers(conn: sqlite3.Connection) -> list[sqlite3.Row]:
+    conn.row_factory = sqlite3.Row
+    return conn.execute(
+        "SELECT * FROM reference_drivers ORDER BY computed_at DESC"
+    ).fetchall()
 
 
 def write_frames(frames: Sequence[StandardFrame], path: Path) -> None:

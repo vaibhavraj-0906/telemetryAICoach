@@ -1,3 +1,4 @@
+import json
 from pathlib import Path
 
 from telemetry_coach import storage
@@ -18,7 +19,7 @@ def test_schema_creates_tables(tmp_path: Path) -> None:
         row[0]
         for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")
     }
-    assert {"sessions", "laps"} <= tables
+    assert {"sessions", "laps", "reference_drivers"} <= tables
 
 
 def test_session_and_lap_round_trip(tmp_path: Path) -> None:
@@ -39,6 +40,27 @@ def test_session_and_lap_round_trip(tmp_path: Path) -> None:
     assert row[0] == 3
     assert row[1] == 200  # 0.2s between first and last frame
     assert row[2] == str(frames_path)
+
+
+def test_reference_driver_cache_round_trip(tmp_path: Path) -> None:
+    conn = storage.connect(tmp_path / "telemetry.sqlite")
+    vector = {"avg_pickup_delay": 0.2, "avg_trail_brake_ratio": None}
+
+    storage.save_reference_driver(
+        conn, "LEC", 2023, "Monza", "Q", vector, "2026-01-01T00:00:00Z"
+    )
+    row = storage.get_reference_driver(conn, "LEC", 2023, "Monza", "Q")
+    assert row is not None
+    assert json.loads(row["style_vector_json"]) == vector
+
+    # Re-saving the same driver/event/session updates in place, not duplicates.
+    storage.save_reference_driver(
+        conn, "LEC", 2023, "Monza", "Q", {"avg_pickup_delay": 0.3}, "2026-01-02T00:00:00Z"
+    )
+    assert len(storage.list_reference_drivers(conn)) == 1
+    assert storage.get_reference_driver(conn, "LEC", 2023, "Monza", "Q")["computed_at"] == "2026-01-02T00:00:00Z"
+
+    assert storage.get_reference_driver(conn, "VER", 2023, "Monza", "Q") is None
 
 
 def test_write_and_read_frames_round_trip(tmp_path: Path) -> None:

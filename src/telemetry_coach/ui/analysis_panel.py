@@ -40,10 +40,15 @@ class AnalysisPanel(QWidget):
                 if zone.time_to_full_throttle is not None
                 else "never reached full throttle"
             )
+            trail = (
+                f"{zone.trail_brake_ratio:.0%}"
+                if zone.trail_brake_ratio is not None
+                else "n/a (no steering data)"
+            )
             lines.append(
                 f"<br><b>Braking zone {zone.index}</b> — "
                 f"brake @ {zone.start_t:.2f}s, peak {zone.peak_brake:.0%}, "
-                f"trail-brake {zone.trail_brake_ratio:.0%} of zone<br>"
+                f"trail-brake {trail} of zone<br>"
                 f"&nbsp;&nbsp;throttle pickup {pickup}, {ttft}"
             )
 
