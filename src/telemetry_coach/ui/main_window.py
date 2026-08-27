@@ -33,6 +33,7 @@ from telemetry_coach.recorder import Recorder
 from telemetry_coach.ui.analysis_panel import AnalysisPanel
 from telemetry_coach.ui.bindings_dialog import BindingsDialog
 from telemetry_coach.ui.fastf1_dialog import FastF1CompareDialog
+from telemetry_coach.ui.ghost_load_dialog import GhostLoadDialog
 from telemetry_coach.ui.live_plot import LiveTelemetryPlot
 from telemetry_coach.ui.overlay import OverlayWindow
 from telemetry_coach.ui.session_view import LapDetailView
@@ -41,6 +42,7 @@ from telemetry_coach.ui.session_view import LapDetailView
 class RecorderThread(QThread):
     frameReceived = Signal(object)
     lapFinalized = Signal(int, str)
+    lapStarted = Signal()
     stateChanged = Signal(str)
     errorOccurred = Signal(str)
 
@@ -72,6 +74,7 @@ class RecorderThread(QThread):
                 lap_id, str(path)
             ),
             on_state_change=self.stateChanged.emit,
+            on_lap_started=self.lapStarted.emit,
         )
         try:
             self._recorder.start()
@@ -83,8 +86,11 @@ class RecorderThread(QThread):
         conn.close()
 
     def request_stop(self) -> None:
+        # request_stop(), not stop() - this runs on the Qt main thread while
+        # run_forever() is looping on this QThread; only the flag-flip is
+        # safe to call cross-thread. See Recorder.run_forever()'s docstring.
         if self._recorder is not None:
-            self._recorder.stop()
+            self._recorder.request_stop()
 
     def reload_bindings(self) -> None:
         if self._recorder is not None:
@@ -135,6 +141,8 @@ class MainWindow(QMainWindow):
         reference_menu = self.menuBar().addMenu("&Reference")
         compare_action = reference_menu.addAction("Compare to F1 Driver…")
         compare_action.triggered.connect(self._open_fastf1_dialog)
+        ghost_action = reference_menu.addAction("Load Driver Overlay…")
+        ghost_action.triggered.connect(self._open_ghost_dialog)
 
         self._overlay = OverlayWindow()
 
@@ -154,6 +162,7 @@ class MainWindow(QMainWindow):
         self._recorder_thread.frameReceived.connect(self._overlay.update_frame)
         self._recorder_thread.lapFinalized.connect(self._on_lap_finalized)
         self._recorder_thread.lapFinalized.connect(lambda *_: self._overlay.lap_finalized())
+        self._recorder_thread.lapStarted.connect(self._overlay.lap_started)
         self._recorder_thread.stateChanged.connect(self._update_status)
         self._recorder_thread.stateChanged.connect(self._overlay.update_state)
         self._recorder_thread.errorOccurred.connect(self._on_error)
@@ -172,7 +181,7 @@ class MainWindow(QMainWindow):
         self._current_state = state
         bindings = BindingMap.load()
         hint = "  ·  ".join(
-            f"{bindings.button_for(action)} = {label}"
+            f"{bindings.label_for(action)} = {label}"
             for action, label in (
                 ("start_recording", "record"),
                 ("stop_recording", "stop"),
@@ -183,6 +192,10 @@ class MainWindow(QMainWindow):
 
     def _open_fastf1_dialog(self) -> None:
         dialog = FastF1CompareDialog(self._db_path, self._current_session_style, self)
+        dialog.exec()
+
+    def _open_ghost_dialog(self) -> None:
+        dialog = GhostLoadDialog(self._overlay, self)
         dialog.exec()
 
     def _current_session_style(self) -> Optional[StyleVector]:

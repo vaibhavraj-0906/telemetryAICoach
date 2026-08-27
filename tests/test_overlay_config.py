@@ -4,7 +4,9 @@ from telemetry_coach.ui.overlay import load_overlay_config, save_overlay_config
 def test_load_missing_file_returns_defaults(tmp_path):
     config = load_overlay_config(tmp_path / "missing.json")
     assert config["locked"] is False
+    assert config["opacity"] == 0.9
     assert config["visible"]["throttle"] is True
+    assert config["visible"]["graph"] is True
 
 
 def test_save_and_load_round_trip(tmp_path):

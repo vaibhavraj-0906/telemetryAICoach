@@ -79,26 +79,33 @@ class ControllerAdapter:
         self._start_time = time.monotonic()
 
     def read_frame(self) -> Optional[StandardFrame]:
-        if self._handle is None or self._start_time is None:
+        # Snapshot into locals once, rather than re-reading self._handle /
+        # self._start_time later in this method - disconnect() can run on
+        # a different thread and null both out between here and the second
+        # use, which used to raise "unsupported operand type(s) for -:
+        # 'float' and 'NoneType'" intermittently on shutdown.
+        handle = self._handle
+        start_time = self._start_time
+        if handle is None or start_time is None:
             return None
 
         with _sdl_lock:
             sdl2.SDL_GameControllerUpdate()
 
-            steering = self._axis(sdl2.SDL_CONTROLLER_AXIS_LEFTX)
+            steering = self._axis(handle, sdl2.SDL_CONTROLLER_AXIS_LEFTX)
             if steering is not None and abs(steering) < _STEER_DEADZONE:
                 steering = 0.0
 
-            throttle = self._trigger(sdl2.SDL_CONTROLLER_AXIS_TRIGGERRIGHT)
-            brake = self._trigger(sdl2.SDL_CONTROLLER_AXIS_TRIGGERLEFT)
+            throttle = self._trigger(handle, sdl2.SDL_CONTROLLER_AXIS_TRIGGERRIGHT)
+            brake = self._trigger(handle, sdl2.SDL_CONTROLLER_AXIS_TRIGGERLEFT)
 
             buttons = {
-                name: bool(sdl2.SDL_GameControllerGetButton(self._handle, code))
+                name: bool(sdl2.SDL_GameControllerGetButton(handle, code))
                 for name, code in _BUTTON_MAP.items()
             }
 
         return StandardFrame(
-            timestamp=time.monotonic() - self._start_time,
+            timestamp=time.monotonic() - start_time,
             steering=steering,
             throttle=throttle,
             brake=brake,
@@ -116,12 +123,14 @@ class ControllerAdapter:
                 self._handle = None
         self._start_time = None
 
-    def _axis(self, axis: int) -> Optional[float]:
-        raw = sdl2.SDL_GameControllerGetAxis(self._handle, axis)
+    @staticmethod
+    def _axis(handle, axis: int) -> Optional[float]:
+        raw = sdl2.SDL_GameControllerGetAxis(handle, axis)
         return max(-1.0, min(1.0, raw / _AXIS_MAX))
 
-    def _trigger(self, axis: int) -> Optional[float]:
-        raw = sdl2.SDL_GameControllerGetAxis(self._handle, axis)
+    @staticmethod
+    def _trigger(handle, axis: int) -> Optional[float]:
+        raw = sdl2.SDL_GameControllerGetAxis(handle, axis)
         return max(0.0, min(1.0, raw / _AXIS_MAX))
 
     @staticmethod

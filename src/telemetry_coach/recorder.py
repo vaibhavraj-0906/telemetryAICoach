@@ -33,6 +33,7 @@ class Recorder:
         on_frame: Optional[Callable[[StandardFrame], None]] = None,
         on_lap_finalized: Optional[Callable[[int, Path], None]] = None,
         on_state_change: Optional[Callable[[State], None]] = None,
+        on_lap_started: Optional[Callable[[], None]] = None,
     ) -> None:
         self._adapter = adapter
         self._bindings = bindings
@@ -43,6 +44,7 @@ class Recorder:
         self._on_frame = on_frame
         self._on_lap_finalized = on_lap_finalized
         self._on_state_change = on_state_change
+        self._on_lap_started = on_lap_started
 
         self._state: State = "idle"
         self._prev_buttons: dict[str, bool] = {}
@@ -68,10 +70,11 @@ class Recorder:
         self._adapter.connect()
 
     def stop(self) -> None:
-        """Disconnect the adapter, finalizing any open lap first."""
-        if self._state == "recording":
-            self._stop_recording()
-        self._adapter.disconnect()
+        """Finalize any open lap and disconnect, synchronously, on the
+        caller's own thread. Only safe to call from whichever thread is
+        also driving poll_once()/run_forever() - see request_stop() for
+        the cross-thread version."""
+        self._shutdown()
         self._running = False
 
     def run_forever(self) -> None:
@@ -79,9 +82,24 @@ class Recorder:
         while self._running:
             self.poll_once()
             time.sleep(self._poll_interval)
+        # Shutdown runs here, on this same polling thread, once the loop
+        # actually exits - not inside request_stop() itself. request_stop()
+        # only flips a flag; it never touches the adapter or database. Doing
+        # the real work from whatever thread called request_stop() instead
+        # (the Qt main thread, via MainWindow.closeEvent) raced this loop's
+        # own poll_once()/_adapter.read_frame() call and crashed intermittently.
+        self._shutdown()
 
     def request_stop(self) -> None:
+        """Thread-safe: only sets a flag run_forever()'s own loop checks.
+        Use this (not stop()) when calling from a different thread than
+        the one running run_forever() - e.g. RecorderThread.request_stop()."""
         self._running = False
+
+    def _shutdown(self) -> None:
+        if self._state == "recording":
+            self._stop_recording()
+        self._adapter.disconnect()
 
     def poll_once(self) -> Optional[StandardFrame]:
         frame = self._adapter.read_frame()
@@ -100,18 +118,21 @@ class Recorder:
         return frame
 
     def _handle_action_edges(self, frame: StandardFrame) -> None:
-        if self._pressed(frame, "start_recording") and self._state == "idle":
+        if self._combo_pressed(frame, "start_recording") and self._state == "idle":
             self._start_recording()
-        elif self._pressed(frame, "stop_recording") and self._state == "recording":
+        elif self._combo_pressed(frame, "stop_recording") and self._state == "recording":
             self._stop_recording()
-        elif self._pressed(frame, "mark_lap") and self._state == "recording":
+        elif self._combo_pressed(frame, "mark_lap") and self._state == "recording":
             self._mark_lap()
 
-    def _pressed(self, frame: StandardFrame, action: str) -> bool:
-        button = self._bindings.button_for(action)
-        return frame.buttons.get(button, False) and not self._prev_buttons.get(
-            button, False
-        )
+    def _combo_pressed(self, frame: StandardFrame, action: str) -> bool:
+        """True the instant every button in the action's combo is held at
+        once - i.e. the combo just became fully satisfied, not merely that
+        it currently is (which would re-fire on every poll while held)."""
+        combo = self._bindings.buttons_for(action)
+        now_all = all(frame.buttons.get(b, False) for b in combo)
+        prev_all = all(self._prev_buttons.get(b, False) for b in combo)
+        return now_all and not prev_all
 
     def _start_recording(self) -> None:
         now = _now_iso()
@@ -122,6 +143,8 @@ class Recorder:
         )
         self._lap_frames = []
         self._set_state("recording")
+        if self._on_lap_started:
+            self._on_lap_started()
 
     def _mark_lap(self) -> None:
         self._finalize_current_lap()
@@ -131,6 +154,8 @@ class Recorder:
             self._conn, self._session_id, self._lap_number, now
         )
         self._lap_frames = []
+        if self._on_lap_started:
+            self._on_lap_started()
 
     def _stop_recording(self) -> None:
         self._finalize_current_lap()

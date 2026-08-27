@@ -28,6 +28,7 @@ import pandas as pd
 from telemetry_coach import storage
 from telemetry_coach.processing.events import extract_features
 from telemetry_coach.processing.pipeline import analyze
+from telemetry_coach.processing.resample import resample_uniform, smooth
 from telemetry_coach.processing.style import StyleVector, extract_style
 
 CACHE_DIR = Path(__file__).resolve().parents[3] / "data" / "fastf1_cache"
@@ -92,6 +93,56 @@ def fetch_driver_laps(
             f"'{driver_code}' had no accurate laps with usable telemetry in this session."
         )
     return frames
+
+
+def fetch_reference_lap(
+    year: int, event: str, session_type: str, driver_code: str
+) -> tuple[pd.DataFrame, str]:
+    """The driver's single fastest accurate lap this session, resampled +
+    smoothed (throttle/brake only) - for the overlay's ghost-driver plot
+    (ui/ghost_plot.py), not the aggregate style comparison. Returns
+    (resampled_df, label) where label is e.g. "LEC · 2023 Monza Q · 1:20.361".
+    """
+    _enable_cache()
+    session = fastf1.get_session(year, event, session_type)
+    session.load(laps=True, telemetry=True, weather=False, messages=False)
+
+    driver_laps = session.laps.pick_drivers(driver_code)
+    if driver_laps.empty:
+        raise RuntimeError(f"No laps found for driver '{driver_code}' in this session.")
+
+    accurate_laps = driver_laps[driver_laps["IsAccurate"]]
+    if accurate_laps.empty:
+        raise RuntimeError(f"'{driver_code}' had no accurate laps in this session.")
+
+    # Sort ascending by lap time, then take the first via .iloc[0] - not
+    # .loc[idxmin()], since .iloc[i] is the access pattern already
+    # confirmed against the real API to return a fastf1.core.Lap (which
+    # has get_car_data()); .loc on a label is unverified here.
+    fastest = accurate_laps.sort_values("LapTime").iloc[0]
+    car_data = fastest.get_car_data()
+    if car_data.empty:
+        raise RuntimeError(f"'{driver_code}'s fastest lap has no telemetry.")
+
+    t = car_data["Time"].dt.total_seconds().to_numpy()
+    t = t - t[0]
+    frames = pd.DataFrame(
+        {
+            "timestamp": t,
+            "throttle": car_data["Throttle"].to_numpy(dtype=float) / 100.0,
+            "brake": car_data["Brake"].to_numpy(dtype=float),
+        }
+    )
+    resampled = smooth(resample_uniform(frames))
+    label = f"{driver_code} · {year} {event} {session_type} · {_format_laptime(fastest['LapTime'])}"
+    return resampled, label
+
+
+def _format_laptime(lap_time) -> str:
+    total_seconds = lap_time.total_seconds()
+    minutes = int(total_seconds // 60)
+    seconds = total_seconds - minutes * 60
+    return f"{minutes}:{seconds:06.3f}"
 
 
 def fetch_driver_style(

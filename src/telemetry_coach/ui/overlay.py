@@ -4,10 +4,12 @@ Prototype only - per the architecture review, this is where we find out
 whether Qt's compositing is fast/stable enough before ever justifying a
 native (C#/WPF) rewrite. Real game telemetry (speed/gear/delta) arrives
 with a game adapter later; until then this shows what the recorder
-already produces live: steering/throttle/brake input and recording/lap
-state. Each row is an independent, hideable component fed by its own
-update method, so a SPEED/GEAR/DELTA row is new code alongside these, not
-a rewrite of this file.
+already produces live: steering/throttle/brake input, recording/lap
+state, a rolling telemetry graph, and - once a reference driver is
+loaded - that driver's lap as a ghost trace with your own telemetry
+drawn over it. Each row is an independent, hideable component fed by its
+own update method, so a SPEED/GEAR/DELTA row is new code alongside these,
+not a rewrite of this file.
 
 Click-through uses Qt.WindowType.WindowTransparentForInput rather than a
 native win32 call - simpler, and confirmed against the Qt 6 docs to work
@@ -23,22 +25,44 @@ import json
 from pathlib import Path
 from typing import Optional
 
+import pandas as pd
 from PySide6.QtCore import QPoint, Qt
 from PySide6.QtGui import QColor, QPainter
-from PySide6.QtWidgets import QFrame, QHBoxLayout, QLabel, QMenu, QVBoxLayout, QWidget
+from PySide6.QtWidgets import (
+    QFrame,
+    QHBoxLayout,
+    QLabel,
+    QMenu,
+    QSlider,
+    QStackedWidget,
+    QVBoxLayout,
+    QWidget,
+    QWidgetAction,
+)
 
 from telemetry_coach.models import StandardFrame
+from telemetry_coach.ui.ghost_plot import GhostPlot
+from telemetry_coach.ui.live_plot import LiveTelemetryPlot
 
 DEFAULT_CONFIG_PATH = Path(__file__).resolve().parents[3] / "config" / "overlay.json"
+
+_GRAPH_SIZE = (300, 150)
 
 _DEFAULT_CONFIG = {
     "x": 60,
     "y": 60,
     "locked": False,
-    "visible": {"status": True, "steering": True, "throttle": True, "brake": True},
+    "opacity": 0.9,
+    "visible": {"status": True, "steering": True, "throttle": True, "brake": True, "graph": True},
 }
 
-_ROW_LABELS = {"status": "Status", "steering": "Steering", "throttle": "Throttle", "brake": "Brake"}
+_ROW_LABELS = {
+    "status": "Status",
+    "steering": "Steering",
+    "throttle": "Throttle",
+    "brake": "Brake",
+    "graph": "Graph",
+}
 
 
 def load_overlay_config(path: Path = DEFAULT_CONFIG_PATH) -> dict:
@@ -130,6 +154,14 @@ class OverlayWindow(QWidget):
         self._laps_recorded = 0
         self._allow_close = False
 
+        # Lap-relative timing for the ghost plot: reset on every real lap
+        # boundary (start_recording or mark_lap - see recorder.py's
+        # on_lap_started), tracked continuously regardless of whether a
+        # ghost is currently loaded so the reference point is already
+        # correct the moment one is.
+        self._lap_start_abs_time: Optional[float] = None
+        self._pending_lap_reset = False
+
         self._build_ui()
         self._apply_config()
 
@@ -176,6 +208,32 @@ class OverlayWindow(QWidget):
         layout.addWidget(self._throttle_row)
         layout.addWidget(self._brake_row)
 
+        self._graph_row = self._build_graph_row()
+        layout.addWidget(self._graph_row)
+
+    def _build_graph_row(self) -> QWidget:
+        self._graph_caption = QLabel("Live")
+        self._graph_caption.setStyleSheet(
+            "color: #9AA3B2; font-family: 'Consolas', monospace;"
+            "font-size: 10px; letter-spacing: 1px;"
+        )
+
+        self._rolling_plot = LiveTelemetryPlot()
+        self._ghost_plot = GhostPlot()
+        self._graph_stack = QStackedWidget()
+        for plot in (self._rolling_plot, self._ghost_plot):
+            plot.setFixedSize(*_GRAPH_SIZE)
+            self._graph_stack.addWidget(plot)
+        self._graph_stack.setFixedSize(*_GRAPH_SIZE)
+
+        row = QWidget()
+        row_layout = QVBoxLayout(row)
+        row_layout.setContentsMargins(0, 4, 0, 0)
+        row_layout.setSpacing(3)
+        row_layout.addWidget(self._graph_caption)
+        row_layout.addWidget(self._graph_stack)
+        return row
+
     @staticmethod
     def _make_row(label_text: str, bar: QWidget) -> tuple[QWidget, QWidget]:
         row = QWidget()
@@ -201,6 +259,17 @@ class OverlayWindow(QWidget):
         if frame.brake is not None:
             self._brake_bar.set_value(frame.brake)
 
+        if self._pending_lap_reset:
+            self._lap_start_abs_time = frame.timestamp
+            self._pending_lap_reset = False
+            self._ghost_plot.reset_lap()
+
+        if self._ghost_plot.has_reference() and self._lap_start_abs_time is not None:
+            lap_t = frame.timestamp - self._lap_start_abs_time
+            self._ghost_plot.add_live_point(lap_t, frame.throttle, frame.brake)
+        else:
+            self._rolling_plot.add_frame(frame)
+
     def update_state(self, state: str) -> None:
         if state == "recording":
             self._status_dot.setStyleSheet("color: #F2812E; font-size: 11px;")
@@ -213,13 +282,38 @@ class OverlayWindow(QWidget):
         self._laps_recorded += 1
         self._laps_label.setText(f"Laps: {self._laps_recorded}")
 
-    # --- position / lock / visibility, persisted to config/overlay.json ---
+    def lap_started(self) -> None:
+        """Marks the start of a new lap (initial start_recording or a
+        mark_lap split) - the next frame becomes lap-relative t=0 for the
+        ghost plot. Wired from Recorder's on_lap_started via RecorderThread."""
+        self._pending_lap_reset = True
+
+    # --- ghost-driver overlay ---
+
+    def load_reference_lap(self, df: pd.DataFrame, label: str) -> None:
+        self._ghost_plot.load_reference(df, label)
+        self._graph_stack.setCurrentWidget(self._ghost_plot)
+        self._graph_caption.setText(f"Ghost: {label}")
+
+    def clear_reference_lap(self) -> None:
+        self._ghost_plot.clear_reference()
+        self._graph_stack.setCurrentWidget(self._rolling_plot)
+        self._graph_caption.setText("Live")
+
+    def has_reference(self) -> bool:
+        return self._ghost_plot.has_reference()
+
+    def reference_label(self) -> str:
+        return self._ghost_plot.reference_label
+
+    # --- position / lock / opacity / visibility, persisted to overlay.json ---
 
     def _apply_config(self) -> None:
         self.move(self._config["x"], self._config["y"])
         for name, row in self._rows().items():
             row.setVisible(self._config["visible"].get(name, True))
         self.set_locked(self._config["locked"], save=False)
+        self.set_opacity(self._config["opacity"], save=False)
         self.adjustSize()
 
     def _rows(self) -> dict[str, QWidget]:
@@ -228,6 +322,7 @@ class OverlayWindow(QWidget):
             "steering": self._steering_row,
             "throttle": self._throttle_row,
             "brake": self._brake_row,
+            "graph": self._graph_row,
         }
 
     def is_locked(self) -> bool:
@@ -239,6 +334,16 @@ class OverlayWindow(QWidget):
         self.setWindowFlag(Qt.WindowType.WindowTransparentForInput, locked)
         if was_visible:
             self.show()  # changing window flags requires re-showing in Qt
+        if save:
+            self._save()
+
+    def opacity(self) -> float:
+        return self._config["opacity"]
+
+    def set_opacity(self, value: float, save: bool = True) -> None:
+        value = max(0.15, min(1.0, value))  # never fully invisible - it'd be unrecoverable
+        self._config["opacity"] = value
+        self.setWindowOpacity(value)
         if save:
             self._save()
 
@@ -258,16 +363,36 @@ class OverlayWindow(QWidget):
 
     def contextMenuEvent(self, event) -> None:  # noqa: N802 (Qt override)
         menu = QMenu(self)
+
         lock_action = menu.addAction("Locked (click-through)")
         lock_action.setCheckable(True)
         lock_action.setChecked(self.is_locked())
         lock_action.triggered.connect(self.set_locked)
+
+        menu.addSeparator()
+        opacity_label = menu.addAction(f"Opacity: {int(self._config['opacity'] * 100)}%")
+        opacity_label.setEnabled(False)
+        opacity_slider = QSlider(Qt.Orientation.Horizontal)
+        opacity_slider.setRange(15, 100)
+        opacity_slider.setValue(int(self._config["opacity"] * 100))
+        opacity_slider.setFixedWidth(150)
+        opacity_slider.valueChanged.connect(lambda v: self.set_opacity(v / 100.0))
+        opacity_action = QWidgetAction(menu)
+        opacity_action.setDefaultWidget(opacity_slider)
+        menu.addAction(opacity_action)
+
         menu.addSeparator()
         for name, label in _ROW_LABELS.items():
             action = menu.addAction(label)
             action.setCheckable(True)
             action.setChecked(self.is_row_visible(name))
             action.triggered.connect(lambda _checked=False, n=name: self.toggle_row(n))
+
+        if self.has_reference():
+            menu.addSeparator()
+            clear_action = menu.addAction(f"Clear ghost ({self.reference_label()})")
+            clear_action.triggered.connect(self.clear_reference_lap)
+
         menu.exec(event.globalPos())
 
     def mousePressEvent(self, event) -> None:  # noqa: N802 (Qt override)

@@ -63,6 +63,13 @@ def test_force_refresh_bypasses_cache(conn, monkeypatch):
     assert len(calls) == 2
 
 
+def test_format_laptime():
+    import pandas as pd
+
+    assert fastf1_source._format_laptime(pd.Timedelta(minutes=1, seconds=20, milliseconds=361)) == "1:20.361"
+    assert fastf1_source._format_laptime(pd.Timedelta(seconds=59, milliseconds=5)) == "0:59.005"
+
+
 def test_fetch_driver_laps_raises_when_driver_has_no_laps(monkeypatch):
     class FakeLaps:
         empty = True
