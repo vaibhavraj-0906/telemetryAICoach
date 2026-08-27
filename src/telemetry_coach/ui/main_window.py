@@ -22,9 +22,13 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from telemetry_coach import storage
 from telemetry_coach.adapters.controller import ControllerAdapter
 from telemetry_coach.bindings import BindingMap
+from telemetry_coach.processing.compare import compare_laps
+from telemetry_coach.processing.pipeline import analyze
 from telemetry_coach.recorder import Recorder
+from telemetry_coach.ui.analysis_panel import AnalysisPanel
 from telemetry_coach.ui.live_plot import LiveTelemetryPlot
 from telemetry_coach.ui.session_view import LapDetailView
 
@@ -42,8 +46,8 @@ class RecorderThread(QThread):
         self._recorder: Recorder | None = None
 
     def run(self) -> None:
-        from telemetry_coach import storage  # local import: SQLite conn must be created on this thread
-
+        # storage.connect() is called here, not in __init__, so the
+        # resulting sqlite3 connection is owned by this thread.
         adapter = ControllerAdapter()
         if not adapter.discover():
             self.errorOccurred.emit(
@@ -82,10 +86,12 @@ class MainWindow(QMainWindow):
     def __init__(self, db_path: Path, laps_dir: Path) -> None:
         super().__init__()
         self.setWindowTitle("Telemetry Coach")
-        self.resize(1000, 640)
+        self.resize(1100, 700)
+        self._db_path = db_path
 
         self._live_plot = LiveTelemetryPlot()
         self._lap_detail = LapDetailView()
+        self._analysis_panel = AnalysisPanel()
         self._lap_list = QListWidget()
         self._lap_list.itemDoubleClicked.connect(self._on_lap_selected)
 
@@ -100,6 +106,8 @@ class MainWindow(QMainWindow):
         right_layout.addWidget(self._lap_list)
         right_layout.addWidget(QLabel("Lap trace"))
         right_layout.addWidget(self._lap_detail)
+        right_layout.addWidget(QLabel("Analysis"))
+        right_layout.addWidget(self._analysis_panel)
 
         splitter = QSplitter()
         splitter.addWidget(left)
@@ -130,8 +138,31 @@ class MainWindow(QMainWindow):
         self._lap_list.addItem(item)
 
     def _on_lap_selected(self, item: QListWidgetItem) -> None:
+        lap_id = int(item.text().removeprefix("Lap "))
         frames_path = Path(item.data(1000))
-        self._lap_detail.load_lap(frames_path)
+
+        resampled, features = analyze(storage.read_frames(frames_path))
+        self._lap_detail.load(resampled, features)
+
+        comparison = self._compare_to_best(lap_id, frames_path, resampled, features)
+        self._analysis_panel.show_analysis(features, comparison)
+
+    def _compare_to_best(self, lap_id: int, frames_path: Path, resampled, features):
+        conn = storage.connect(self._db_path)
+        try:
+            lap_row = storage.get_lap(conn, lap_id)
+            if lap_row is None:
+                return None
+            best = storage.best_lap_in_session(conn, lap_row["session_id"], lap_id)
+            if best is None or best["frames_path"] == str(frames_path):
+                return None
+
+            ref_resampled, ref_features = analyze(
+                storage.read_frames(Path(best["frames_path"]))
+            )
+            return compare_laps(resampled, ref_resampled, features, ref_features)
+        finally:
+            conn.close()
 
     def closeEvent(self, event) -> None:  # noqa: N802 (Qt override)
         self._recorder_thread.request_stop()

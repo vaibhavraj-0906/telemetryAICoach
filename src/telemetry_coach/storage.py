@@ -17,7 +17,7 @@ import json
 import sqlite3
 from dataclasses import asdict
 from pathlib import Path
-from typing import Sequence
+from typing import Optional, Sequence
 
 import pandas as pd
 
@@ -99,6 +99,24 @@ def finalize_lap(
     )
     conn.commit()
     return frames_path
+
+
+def get_lap(conn: sqlite3.Connection, lap_id: int) -> Optional[sqlite3.Row]:
+    conn.row_factory = sqlite3.Row
+    return conn.execute("SELECT * FROM laps WHERE id = ?", (lap_id,)).fetchone()
+
+
+def best_lap_in_session(
+    conn: sqlite3.Connection, session_id: int, exclude_lap_id: int
+) -> Optional[sqlite3.Row]:
+    """The shortest completed lap in this session other than the given one -
+    the personal-best reference for a same-session comparison."""
+    conn.row_factory = sqlite3.Row
+    return conn.execute(
+        "SELECT * FROM laps WHERE session_id = ? AND id != ? "
+        "AND duration_ms IS NOT NULL ORDER BY duration_ms ASC LIMIT 1",
+        (session_id, exclude_lap_id),
+    ).fetchone()
 
 
 def write_frames(frames: Sequence[StandardFrame], path: Path) -> None:
