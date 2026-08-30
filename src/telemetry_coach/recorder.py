@@ -33,6 +33,8 @@ class Recorder:
         on_frame: Optional[Callable[[StandardFrame], None]] = None,
         on_lap_finalized: Optional[Callable[[int, Path], None]] = None,
         on_state_change: Optional[Callable[[State], None]] = None,
+        on_lap_started: Optional[Callable[[], None]] = None,
+        should_continue: Optional[Callable[[], bool]] = None,
     ) -> None:
         self._adapter = adapter
         self._bindings = bindings
@@ -43,6 +45,8 @@ class Recorder:
         self._on_frame = on_frame
         self._on_lap_finalized = on_lap_finalized
         self._on_state_change = on_state_change
+        self._on_lap_started = on_lap_started
+        self._should_continue = should_continue
 
         self._state: State = "idle"
         self._prev_buttons: dict[str, bool] = {}
@@ -51,6 +55,7 @@ class Recorder:
         self._lap_number = 0
         self._lap_frames: list[StandardFrame] = []
         self._running = False
+        self._auto_lap_number: Optional[int] = None
 
     @property
     def state(self) -> State:
@@ -68,26 +73,48 @@ class Recorder:
         self._adapter.connect()
 
     def stop(self) -> None:
-        """Disconnect the adapter, finalizing any open lap first."""
-        if self._state == "recording":
-            self._stop_recording()
-        self._adapter.disconnect()
+        """Finalize any open lap and disconnect, synchronously, on the
+        caller's own thread. Only safe to call from whichever thread is
+        also driving poll_once()/run_forever() - see request_stop() for
+        the cross-thread version."""
+        self._shutdown()
         self._running = False
 
     def run_forever(self) -> None:
         self._running = True
-        while self._running:
+        # `start()` isn't called by the caller any more - the supervising
+        # RecorderThread already connected the adapter before handing it
+        # over, so opening it a second time here would be a redundant
+        # SDL_GameControllerOpen on the same device.
+        while self._running and (self._should_continue is None or self._should_continue()):
             self.poll_once()
             time.sleep(self._poll_interval)
+        # Shutdown runs here, on this same polling thread, once the loop
+        # actually exits - not inside request_stop() itself. request_stop()
+        # only flips a flag; it never touches the adapter or database. Doing
+        # the real work from whatever thread called request_stop() instead
+        # (the Qt main thread, via MainWindow.closeEvent) raced this loop's
+        # own poll_once()/_adapter.read_frame() call and crashed intermittently.
+        self._shutdown()
 
     def request_stop(self) -> None:
+        """Thread-safe: only sets a flag run_forever()'s own loop checks.
+        Use this (not stop()) when calling from a different thread than
+        the one running run_forever() - e.g. RecorderThread.request_stop()."""
         self._running = False
+
+    def _shutdown(self) -> None:
+        if self._state == "recording":
+            self._stop_recording()
+        self._adapter.disconnect()
 
     def poll_once(self) -> Optional[StandardFrame]:
         frame = self._adapter.read_frame()
         if frame is None:
             return None
 
+        if frame.lap_number is not None:
+            self._handle_auto_lap(frame)
         self._handle_action_edges(frame)
 
         if self._state == "recording":
@@ -99,19 +126,49 @@ class Recorder:
         self._prev_buttons = frame.buttons
         return frame
 
-    def _handle_action_edges(self, frame: StandardFrame) -> None:
-        if self._pressed(frame, "start_recording") and self._state == "idle":
+    def _handle_auto_lap(self, frame: StandardFrame) -> None:
+        """Drive recording from the game's own lap counter.
+
+        This is the whole point of using game telemetry: the driver never
+        has to reach for a button mid-lap, and lap boundaries land exactly
+        on the timing line instead of wherever a thumb happened to land.
+        The manual button bindings stay active as an override, and remain
+        the only mechanism when recording controller input alone.
+        """
+        lap_number = frame.lap_number
+        if self._state == "idle":
             self._start_recording()
-        elif self._pressed(frame, "stop_recording") and self._state == "recording":
+            self._auto_lap_number = lap_number
+            return
+
+        if self._auto_lap_number is None:
+            self._auto_lap_number = lap_number
+            return
+
+        if lap_number != self._auto_lap_number:
+            # The game reports the completed lap's time in last_lap_time_ms
+            # at exactly this transition - authoritative, so prefer it over
+            # anything derived from our own sampling.
+            self._finalize_current_lap(duration_ms=frame.last_lap_time_ms)
+            self._begin_next_lap()
+            self._auto_lap_number = lap_number
+
+    def _handle_action_edges(self, frame: StandardFrame) -> None:
+        if self._combo_pressed(frame, "start_recording") and self._state == "idle":
+            self._start_recording()
+        elif self._combo_pressed(frame, "stop_recording") and self._state == "recording":
             self._stop_recording()
-        elif self._pressed(frame, "mark_lap") and self._state == "recording":
+        elif self._combo_pressed(frame, "mark_lap") and self._state == "recording":
             self._mark_lap()
 
-    def _pressed(self, frame: StandardFrame, action: str) -> bool:
-        button = self._bindings.button_for(action)
-        return frame.buttons.get(button, False) and not self._prev_buttons.get(
-            button, False
-        )
+    def _combo_pressed(self, frame: StandardFrame, action: str) -> bool:
+        """True the instant every button in the action's combo is held at
+        once - i.e. the combo just became fully satisfied, not merely that
+        it currently is (which would re-fire on every poll while held)."""
+        combo = self._bindings.buttons_for(action)
+        now_all = all(frame.buttons.get(b, False) for b in combo)
+        prev_all = all(self._prev_buttons.get(b, False) for b in combo)
+        return now_all and not prev_all
 
     def _start_recording(self) -> None:
         now = _now_iso()
@@ -122,15 +179,22 @@ class Recorder:
         )
         self._lap_frames = []
         self._set_state("recording")
+        if self._on_lap_started:
+            self._on_lap_started()
 
     def _mark_lap(self) -> None:
         self._finalize_current_lap()
+        self._begin_next_lap()
+
+    def _begin_next_lap(self) -> None:
         now = _now_iso()
         self._lap_number += 1
         self._lap_id = storage.create_lap(
             self._conn, self._session_id, self._lap_number, now
         )
         self._lap_frames = []
+        if self._on_lap_started:
+            self._on_lap_started()
 
     def _stop_recording(self) -> None:
         self._finalize_current_lap()
@@ -139,11 +203,16 @@ class Recorder:
         self._lap_id = None
         self._set_state("idle")
 
-    def _finalize_current_lap(self) -> None:
+    def _finalize_current_lap(self, duration_ms: Optional[int] = None) -> None:
         if self._lap_id is None or not self._lap_frames:
             return
         path = storage.finalize_lap(
-            self._conn, self._lap_id, self._lap_frames, self._laps_dir, _now_iso()
+            self._conn,
+            self._lap_id,
+            self._lap_frames,
+            self._laps_dir,
+            _now_iso(),
+            duration_ms=duration_ms,
         )
         if self._on_lap_finalized:
             self._on_lap_finalized(self._lap_id, path)

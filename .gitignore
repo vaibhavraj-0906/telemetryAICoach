@@ -9,6 +9,7 @@ dist/
 # recorded telemetry (local data, not source)
 data/*.sqlite
 data/laps/*.parquet
+data/fastf1_cache/
 
 # editors
 .vscode/

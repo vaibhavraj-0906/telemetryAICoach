@@ -95,3 +95,43 @@ def test_compare_laps_reports_later_braking_and_slower_pickup():
     delta = comparison.zone_deltas[0]
     assert delta.brake_point_delta == pytest.approx(0.15, abs=0.03)
     assert delta.pickup_delta == pytest.approx(0.2, abs=0.05)
+
+
+def test_time_to_full_throttle_does_not_bleed_into_next_braking_zone():
+    """Regression test: a real FastF1 lap (Monza, back-to-back corners)
+    returned avg_time_to_full_throttle=4.2s because the search for "throttle
+    exceeds 95%" wasn't bounded, so it ran straight through a second
+    braking zone before finding a 95%+ sample. This lap never reaches full
+    throttle between zone 1 and zone 2 - only after zone 2."""
+    hz = 100.0
+    t = np.arange(0.0, 3.0, 1.0 / hz)
+    brake = np.zeros_like(t)
+    brake[(t >= 0.5) & (t < 0.7)] = 0.8  # zone 1
+    brake[(t >= 1.0) & (t < 1.3)] = 0.8  # zone 2
+
+    throttle = np.ones_like(t)
+    throttle[t < 0.5] = 1.0
+    throttle[(t >= 0.5) & (t < 0.7)] = 0.0
+    partial = (t >= 0.7) & (t < 1.0)  # partial recovery, capped at 60% - never full
+    throttle[partial] = np.clip((t[partial] - 0.7) / 0.3 * 0.6, 0, 0.6)
+    throttle[(t >= 1.0) & (t < 1.3)] = 0.0
+    ramp = (t >= 1.3) & (t < 1.6)  # full recovery only after zone 2
+    throttle[ramp] = (t[ramp] - 1.3) / 0.3
+    throttle[t >= 1.6] = 1.0
+
+    df = pd.DataFrame(
+        {
+            "timestamp": t,
+            "throttle": throttle,
+            "brake": brake,
+            "steering": np.zeros_like(t),
+            "clutch": np.zeros_like(t),
+        }
+    )
+    resampled = smooth(resample_uniform(df, hz=100.0))
+    features = extract_features(resampled)
+
+    assert len(features.braking_zones) == 2
+    zone1, zone2 = features.braking_zones
+    assert zone1.time_to_full_throttle is None
+    assert zone2.time_to_full_throttle == pytest.approx(0.3, abs=0.05)

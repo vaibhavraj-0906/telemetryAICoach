@@ -1,0 +1,13 @@
+{
+  "x": 60,
+  "y": 60,
+  "locked": true,
+  "opacity": 0.3,
+  "visible": {
+    "status": true,
+    "steering": true,
+    "throttle": true,
+    "brake": true,
+    "graph": true
+  }
+}

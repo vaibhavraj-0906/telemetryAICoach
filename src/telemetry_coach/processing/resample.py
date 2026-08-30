@@ -16,6 +16,17 @@ from scipy.signal import savgol_filter
 
 INPUT_COLUMNS = ("steering", "throttle", "brake", "clutch")
 
+# Every input signal is physically bounded; Savitzky-Golay can overshoot
+# those bounds near a sharp edge (e.g. FastF1's boolean brake channel:
+# instant 0->1 transitions ring right past 1.0). Clamped after smoothing so
+# a value like peak_brake=1.007 never reaches display or feature extraction.
+_COLUMN_RANGES = {
+    "steering": (-1.0, 1.0),
+    "throttle": (0.0, 1.0),
+    "brake": (0.0, 1.0),
+    "clutch": (0.0, 1.0),
+}
+
 
 def resample_uniform(df: pd.DataFrame, hz: float = 100.0) -> pd.DataFrame:
     """Re-index a lap's frames onto a fixed-rate time grid starting at 0.
@@ -65,7 +76,11 @@ def smooth(
     out = df.copy()
     for col in columns:
         if col in out.columns:
-            out[col] = savgol_filter(
+            smoothed = savgol_filter(
                 out[col].to_numpy(), window_length=window, polyorder=polyorder
             )
+            if col in _COLUMN_RANGES:
+                lo, hi = _COLUMN_RANGES[col]
+                smoothed = np.clip(smoothed, lo, hi)
+            out[col] = smoothed
     return out
