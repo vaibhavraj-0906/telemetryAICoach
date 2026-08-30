@@ -97,13 +97,23 @@ def finalize_lap(
     frames: Sequence[StandardFrame],
     laps_dir: Path,
     ended_at: str,
+    duration_ms: Optional[int] = None,
 ) -> Path:
-    """Write the lap's frames to Parquet and record the result in SQLite."""
+    """Write the lap's frames to Parquet and record the result in SQLite.
+
+    `duration_ms` lets a game adapter supply the game's OWN lap time, which
+    is what the player sees on screen and is authoritative. Falling back to
+    the frame-timestamp span is only right for controller-only recording,
+    where the lap boundary is a button press rather than the timing line.
+    """
     laps_dir.mkdir(parents=True, exist_ok=True)
     frames_path = laps_dir / f"lap_{lap_id}.parquet"
     write_frames(frames, frames_path)
 
-    duration_ms = int(round((frames[-1].timestamp - frames[0].timestamp) * 1000)) if frames else 0
+    if duration_ms is None:
+        duration_ms = (
+            int(round((frames[-1].timestamp - frames[0].timestamp) * 1000)) if frames else 0
+        )
     conn.execute(
         "UPDATE laps SET ended_at = ?, duration_ms = ?, frame_count = ?, "
         "frames_path = ? WHERE id = ?",

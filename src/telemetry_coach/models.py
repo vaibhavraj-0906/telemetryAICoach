@@ -40,6 +40,14 @@ class StandardFrame:
     # Consumables - only game adapters can fill these.
     fuel: Optional[float] = None
 
+    # The game's own authoritative lap timing, when the source reports it.
+    # Preferred over deriving a lap time from frame timestamps: this is the
+    # number actually shown on the player's screen, and it doesn't drift
+    # with sampling jitter or a late-started recording.
+    current_lap_time_ms: Optional[int] = None
+    last_lap_time_ms: Optional[int] = None
+    lap_invalid: Optional[bool] = None
+
     # Raw button/axis state for the recording-control layer (bindings.py).
     # Not part of the "driving" signal - kept separate so processing code
     # never has to filter it out.

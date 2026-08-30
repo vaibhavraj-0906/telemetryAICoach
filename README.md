@@ -19,18 +19,33 @@ pip install -e ".[dev]"
 
 ## Run
 
-Plug in a gamepad, then:
-
 ```bash
 python -m telemetry_coach.app
 ```
 
-Default bindings (`config/bindings.json`): **Start** = begin recording,
-**Back** = stop recording, **Y** = mark lap (splits the current recording
-into a new lap without stopping). Rebind them from the app itself —
-**Settings → Controller Bindings…** shows every raw button live as you
-press it and lets you reassign any action; changes apply immediately, no
-restart needed.
+### Recommended: F1 game telemetry (F1 22–25)
+
+In the game: **Settings → Telemetry Settings → UDP Telemetry: On**, IP
+`127.0.0.1`, Port `20777`, **UDP Format: your game's year**. Then just
+drive — laps are detected from the game's own lap counter and stored with
+the game's own lap times, so there's nothing to press mid-lap.
+
+The app picks this up automatically. To force it, use **Settings →
+Telemetry Source**. The status bar always says which source is live, and
+warns if packets arrive but decode implausibly (usually a UDP Format
+mismatch).
+
+### Controller-only (no game)
+
+Plug in a gamepad and use the button combos to record manually. Defaults
+(`config/bindings.json`): **A + X** = start, **B + Y** = stop, **Y** =
+mark lap. Combos rather than single buttons, so a binding can safely share
+a face button with gear shifting.
+
+Rebind from **Settings → Controller Bindings…** — it shows every raw
+button live as you press it (also the quickest way to spot Steam Input
+intercepting a button), and captures a combo: hold the buttons you want,
+then release. Changes apply immediately, no restart.
 
 Double-click a recorded lap to see its trace with detected braking zones,
 throttle-pickup timing, and (once you have two or more laps) a comparison
@@ -71,6 +86,9 @@ src/telemetry_coach/
   adapters/
     base.py               TelemetryAdapter protocol every source implements
     controller.py          SDL2 gamepad adapter
+    f1_udp.py               F1 22-25 UDP telemetry (speed, gear, lap times, distance)
+  sources.py              which source to record from (config/source.json)
+  formatting.py           lap-time formatting
   bindings.py             button -> action mapping (config/bindings.json)
   recorder.py             polls an adapter, turns button edges into record/lap events
   storage.py              SQLite metadata + Parquet-per-lap frames + reference-driver cache
@@ -93,12 +111,13 @@ src/telemetry_coach/
 
 ## What's next
 
-Blocked on real game telemetry: corner segmentation and true distance-based
-alignment need a speed/track-position signal controller-only recording
-doesn't have. Everything currently marked "time-based, not distance-based"
-in the processing/ docstrings gets upgraded once a game adapter (F1 UDP is
-the natural first target — better-documented than ACC's shared memory, and
-pairs directly with the existing FastF1 integration) lands. After that:
-wheel support (the input layer already reads through SDL2's shared
-gamepad/wheel model), an AI narration layer on top of the structured
-findings this already produces, and packaging for distribution.
+The F1 adapter now supplies real track distance, so the processing layer's
+big upgrade is unblocked: `processing/resample.py` still indexes laps by
+elapsed time, and should switch to distance for any lap that has it. That
+in turn makes corner segmentation (rather than "the Nth time you braked")
+and true corner-by-corner comparison possible.
+
+After that: an ACC shared-memory adapter, wheel support (the input layer
+already reads through SDL2's shared gamepad/wheel model), an AI narration
+layer over the structured findings this already produces, and packaging
+for distribution.

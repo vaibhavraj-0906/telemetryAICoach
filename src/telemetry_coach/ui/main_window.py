@@ -29,7 +29,16 @@ from PySide6.QtWidgets import (
 from telemetry_coach import storage
 from telemetry_coach.formatting import format_delta, format_lap_time
 from telemetry_coach.adapters.controller import ControllerAdapter
+from telemetry_coach.adapters.f1_udp import F1UDPAdapter
 from telemetry_coach.bindings import BindingMap
+from telemetry_coach.sources import (
+    AUTO,
+    CONTROLLER,
+    F1_UDP,
+    SOURCE_LABELS,
+    load_source_config,
+    save_source_config,
+)
 from telemetry_coach.processing.compare import compare_laps
 from telemetry_coach.processing.pipeline import analyze
 from telemetry_coach.processing.style import StyleVector, extract_style
@@ -73,38 +82,98 @@ class RecorderThread(QThread):
         # storage.connect() is called here, not in __init__, so the
         # resulting sqlite3 connection is owned by this thread.
         conn = storage.connect(self._db_path)
-        announced_waiting = False
+        announced = None
         try:
             while self._running:
-                adapter = ControllerAdapter()
-                if not adapter.discover():
-                    if not announced_waiting:
-                        self.connectionChanged.emit(
-                            False, "Waiting for a controller — plug one in or turn it on."
-                        )
-                        announced_waiting = True
+                adapter, detail = self._acquire_source()
+                if adapter is None:
+                    if announced != detail:
+                        self.connectionChanged.emit(False, detail)
+                        announced = detail
                     self._sleep_between_retries()
                     continue
 
-                try:
-                    adapter.connect()
-                except Exception as exc:  # unrecognized device, permissions, ...
-                    if not announced_waiting:
-                        self.connectionChanged.emit(False, str(exc))
-                        announced_waiting = True
-                    self._sleep_between_retries()
-                    continue
-
-                announced_waiting = False
-                self.connectionChanged.emit(
-                    True, adapter.device_name() or "Controller connected"
-                )
+                announced = None
+                self.connectionChanged.emit(True, detail)
                 self._run_session(adapter, conn)
         finally:
             conn.close()
 
-    def _run_session(self, adapter: ControllerAdapter, conn) -> None:
-        """Poll one connected controller until it goes away or we stop."""
+    def _acquire_source(self):
+        """Returns (connected_adapter, detail) or (None, why_not).
+
+        In AUTO mode the F1 UDP listener is preferred but only *claimed* once
+        packets actually arrive - binding the port succeeds even with no game
+        running, so binding alone would wrongly lock out the controller.
+        """
+        config = load_source_config()
+        choice = config["source"]
+        port = config.get("udp_port", 20777)
+
+        if choice in (F1_UDP, AUTO):
+            udp = F1UDPAdapter(port=port)
+            if udp.discover():
+                try:
+                    udp.connect()
+                except Exception as exc:
+                    if choice == F1_UDP:
+                        return None, str(exc)
+                else:
+                    if self._wait_for_packets(udp, seconds=1.5):
+                        return udp, f"F1 telemetry on UDP {port}"
+                    udp.disconnect()
+                    if choice == F1_UDP:
+                        # Honest status, and the supervisor retries every
+                        # second - so it connects by itself once you're
+                        # actually on track.
+                        return None, (
+                            f"Listening on UDP {port}, no packets yet — enable UDP "
+                            "Telemetry in the game (Settings > Telemetry Settings)."
+                        )
+            elif choice == F1_UDP:
+                return None, f"UDP port {port} is already in use by another program."
+
+        if choice in (CONTROLLER, AUTO):
+            pad = ControllerAdapter()
+            if pad.discover():
+                try:
+                    pad.connect()
+                    return pad, pad.device_name() or "Controller connected"
+                except Exception as exc:  # unrecognized device, permissions, ...
+                    return None, str(exc)
+
+        return None, "Waiting for F1 telemetry or a controller…"
+
+    def _wait_for_packets(self, udp: "F1UDPAdapter", seconds: float) -> bool:
+        """AUTO mode gives the game a moment to prove it's actually sending."""
+        if seconds <= 0:
+            return True
+        deadline = time.monotonic() + seconds
+        while self._running and time.monotonic() < deadline:
+            udp.read_frame()
+            if udp.is_receiving():
+                return True
+            time.sleep(0.05)
+        return udp.is_receiving()
+
+    def _run_session(self, adapter, conn) -> None:
+        """Poll one connected source until it goes away or we stop."""
+        if isinstance(adapter, ControllerAdapter):
+            still_alive = adapter.is_attached
+            lost_message = "Controller disconnected."
+        else:
+            # A game can be paused or sit in menus without sending packets,
+            # so a brief gap must not be treated as the source going away.
+            # The grace window also covers the case where the session starts
+            # before the first packet has landed - without it, is_receiving()
+            # is False on the very first check and the session ends instantly.
+            session_start = time.monotonic()
+            still_alive = lambda: (
+                adapter.is_receiving(timeout_seconds=15.0)
+                or (time.monotonic() - session_start) < 15.0
+            )
+            lost_message = "F1 telemetry stopped arriving."
+
         self._recorder = Recorder(
             adapter,
             BindingMap.load(),
@@ -116,12 +185,12 @@ class RecorderThread(QThread):
             ),
             on_state_change=self.stateChanged.emit,
             on_lap_started=self.lapStarted.emit,
-            should_continue=lambda: self._running and adapter.is_attached(),
+            should_continue=lambda: self._running and still_alive(),
         )
         self._recorder.run_forever()
         self._recorder = None
         if self._running:
-            self.connectionChanged.emit(False, "Controller disconnected.")
+            self.connectionChanged.emit(False, lost_message)
 
     def _sleep_between_retries(self) -> None:
         deadline = time.monotonic() + self.RETRY_SECONDS
@@ -133,6 +202,13 @@ class RecorderThread(QThread):
         # run_forever() is looping on this QThread; only the flag-flip is
         # safe to call cross-thread. See Recorder.run_forever()'s docstring.
         self._running = False
+        recorder = self._recorder
+        if recorder is not None:
+            recorder.request_stop()
+
+    def drop_current_source(self) -> None:
+        """End the current source's session without stopping the thread, so
+        the supervisor loop immediately re-acquires using the new setting."""
         recorder = self._recorder
         if recorder is not None:
             recorder.request_stop()
@@ -192,6 +268,16 @@ class MainWindow(QMainWindow):
         bindings_action = settings_menu.addAction("Controller Bindings…")
         bindings_action.triggered.connect(self._open_bindings_dialog)
 
+        source_menu = settings_menu.addMenu("Telemetry Source")
+        current_source = load_source_config()["source"]
+        self._source_actions = []
+        for key in (AUTO, F1_UDP, CONTROLLER):
+            action = source_menu.addAction(SOURCE_LABELS[key])
+            action.setCheckable(True)
+            action.setChecked(key == current_source)
+            action.triggered.connect(lambda _c=False, k=key: self._set_source(k))
+            self._source_actions.append((key, action))
+
         reference_menu = self.menuBar().addMenu("&Reference")
         compare_action = reference_menu.addAction("Compare to F1 Driver…")
         compare_action.triggered.connect(self._open_fastf1_dialog)
@@ -239,6 +325,17 @@ class MainWindow(QMainWindow):
         self._recorder_thread.start()
 
         self._reload_sessions()
+
+    def _set_source(self, key: str) -> None:
+        config = load_source_config()
+        config["source"] = key
+        save_source_config(config)
+        for other_key, action in self._source_actions:
+            action.setChecked(other_key == key)
+        # The supervisor re-reads the config each time it acquires a source,
+        # so dropping the current one is enough to switch over - no restart.
+        self._recorder_thread.drop_current_source()
+        self.statusBar().showMessage(f"Telemetry source: {SOURCE_LABELS[key]}")
 
     def _set_overlay_visible(self, visible: bool) -> None:
         self._overlay.setVisible(visible)
@@ -351,13 +448,14 @@ class MainWindow(QMainWindow):
             conn.close()
 
         best_ms = min((lap["duration_ms"] for lap in laps), default=None)
+        best_marked = False
         self._lap_list.clear()
         for lap in laps:
-            delta = (
-                format_delta(lap["duration_ms"] - best_ms)
-                if best_ms is not None and lap["duration_ms"] != best_ms
-                else "  (best)"
-            )
+            if not best_marked and lap["duration_ms"] == best_ms:
+                delta = "  (best)"  # only the first lap to set the time owns the label
+                best_marked = True
+            else:
+                delta = format_delta(lap["duration_ms"] - best_ms)
             item = QListWidgetItem(
                 f"Lap {lap['lap_number']}    {format_lap_time(lap['duration_ms'])}   {delta}"
             )

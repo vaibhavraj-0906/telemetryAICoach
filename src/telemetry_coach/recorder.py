@@ -55,6 +55,7 @@ class Recorder:
         self._lap_number = 0
         self._lap_frames: list[StandardFrame] = []
         self._running = False
+        self._auto_lap_number: Optional[int] = None
 
     @property
     def state(self) -> State:
@@ -112,6 +113,8 @@ class Recorder:
         if frame is None:
             return None
 
+        if frame.lap_number is not None:
+            self._handle_auto_lap(frame)
         self._handle_action_edges(frame)
 
         if self._state == "recording":
@@ -122,6 +125,33 @@ class Recorder:
 
         self._prev_buttons = frame.buttons
         return frame
+
+    def _handle_auto_lap(self, frame: StandardFrame) -> None:
+        """Drive recording from the game's own lap counter.
+
+        This is the whole point of using game telemetry: the driver never
+        has to reach for a button mid-lap, and lap boundaries land exactly
+        on the timing line instead of wherever a thumb happened to land.
+        The manual button bindings stay active as an override, and remain
+        the only mechanism when recording controller input alone.
+        """
+        lap_number = frame.lap_number
+        if self._state == "idle":
+            self._start_recording()
+            self._auto_lap_number = lap_number
+            return
+
+        if self._auto_lap_number is None:
+            self._auto_lap_number = lap_number
+            return
+
+        if lap_number != self._auto_lap_number:
+            # The game reports the completed lap's time in last_lap_time_ms
+            # at exactly this transition - authoritative, so prefer it over
+            # anything derived from our own sampling.
+            self._finalize_current_lap(duration_ms=frame.last_lap_time_ms)
+            self._begin_next_lap()
+            self._auto_lap_number = lap_number
 
     def _handle_action_edges(self, frame: StandardFrame) -> None:
         if self._combo_pressed(frame, "start_recording") and self._state == "idle":
@@ -154,6 +184,9 @@ class Recorder:
 
     def _mark_lap(self) -> None:
         self._finalize_current_lap()
+        self._begin_next_lap()
+
+    def _begin_next_lap(self) -> None:
         now = _now_iso()
         self._lap_number += 1
         self._lap_id = storage.create_lap(
@@ -170,11 +203,16 @@ class Recorder:
         self._lap_id = None
         self._set_state("idle")
 
-    def _finalize_current_lap(self) -> None:
+    def _finalize_current_lap(self, duration_ms: Optional[int] = None) -> None:
         if self._lap_id is None or not self._lap_frames:
             return
         path = storage.finalize_lap(
-            self._conn, self._lap_id, self._lap_frames, self._laps_dir, _now_iso()
+            self._conn,
+            self._lap_id,
+            self._lap_frames,
+            self._laps_dir,
+            _now_iso(),
+            duration_ms=duration_ms,
         )
         if self._on_lap_finalized:
             self._on_lap_finalized(self._lap_id, path)

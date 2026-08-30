@@ -254,3 +254,60 @@ def test_lap_started_callback_fires_on_start_and_each_mark_lap(tmp_path: Path) -
     for _ in range(len(frames)):
         recorder.poll_once()
     assert len(lap_starts) == 2
+
+
+def game_frame(t: float, lap: int, last_lap_ms: int = 0) -> StandardFrame:
+    """A frame as a game adapter produces it: carries a lap number, so the
+    recorder should drive itself without any button press."""
+    return StandardFrame(
+        timestamp=t, throttle=0.5, brake=0.0, steering=0.0, speed=200.0,
+        lap_number=lap, last_lap_time_ms=last_lap_ms or None, buttons={},
+    )
+
+
+def test_game_telemetry_starts_recording_without_any_button_press(tmp_path: Path) -> None:
+    """The core reason to use game telemetry: no reaching for a button
+    mid-lap. The first frame carrying a lap number starts the session."""
+    recorder, _ = make_recorder(tmp_path, [game_frame(0.0, lap=1)])
+    recorder.poll_once()
+    assert recorder.state == "recording"
+
+
+def test_lap_boundary_is_detected_from_the_games_lap_counter(tmp_path: Path) -> None:
+    frames = [
+        game_frame(0.0, lap=1),
+        game_frame(0.1, lap=1),
+        game_frame(0.2, lap=2, last_lap_ms=83456),  # crossed the line
+        game_frame(0.3, lap=2),
+    ]
+    recorder, events = make_recorder(tmp_path, frames)
+    for _ in range(len(frames)):
+        recorder.poll_once()
+
+    finalized = [e for e in events if isinstance(e, tuple)]
+    assert len(finalized) == 1, "lap should be finalized on the lap-number change"
+
+
+def test_stored_lap_time_comes_from_the_game_not_our_sampling(tmp_path: Path) -> None:
+    """The game's own lap time is what the player sees on screen, and it
+    doesn't depend on when our recording happened to start."""
+    conn = sqlite3.connect(":memory:")
+    conn.executescript(storage.SCHEMA)
+    frames = [
+        game_frame(0.0, lap=1),
+        game_frame(0.1, lap=1),
+        game_frame(0.2, lap=2, last_lap_ms=83456),
+    ]
+    finalized = []
+    recorder = Recorder(
+        FakeAdapter(frames), TEST_BINDINGS, conn, tmp_path,
+        on_lap_finalized=lambda lap_id, path: finalized.append(lap_id),
+    )
+    for _ in range(len(frames)):
+        recorder.poll_once()
+
+    row = conn.execute(
+        "SELECT duration_ms FROM laps WHERE id = ?", (finalized[0],)
+    ).fetchone()
+    # Frame span was only 0.2s; the real lap took 1:23.456.
+    assert row[0] == 83456
