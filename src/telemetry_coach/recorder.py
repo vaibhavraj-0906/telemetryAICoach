@@ -34,6 +34,7 @@ class Recorder:
         on_lap_finalized: Optional[Callable[[int, Path], None]] = None,
         on_state_change: Optional[Callable[[State], None]] = None,
         on_lap_started: Optional[Callable[[], None]] = None,
+        should_continue: Optional[Callable[[], bool]] = None,
     ) -> None:
         self._adapter = adapter
         self._bindings = bindings
@@ -45,6 +46,7 @@ class Recorder:
         self._on_lap_finalized = on_lap_finalized
         self._on_state_change = on_state_change
         self._on_lap_started = on_lap_started
+        self._should_continue = should_continue
 
         self._state: State = "idle"
         self._prev_buttons: dict[str, bool] = {}
@@ -79,7 +81,11 @@ class Recorder:
 
     def run_forever(self) -> None:
         self._running = True
-        while self._running:
+        # `start()` isn't called by the caller any more - the supervising
+        # RecorderThread already connected the adapter before handing it
+        # over, so opening it a second time here would be a redundant
+        # SDL_GameControllerOpen on the same device.
+        while self._running and (self._should_continue is None or self._should_continue()):
             self.poll_once()
             time.sleep(self._poll_interval)
         # Shutdown runs here, on this same polling thread, once the loop

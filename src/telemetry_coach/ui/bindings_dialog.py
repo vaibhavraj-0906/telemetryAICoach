@@ -13,14 +13,17 @@ confirm. This is what makes a binding survive sharing a face button with
 something else (gear shifting, say) - a lone A firing on every upshift
 isn't a combo, A+X held together essentially never happens by accident.
 
-Runs its own ControllerAdapter alongside the recorder's; see the
-concurrency note in adapters/controller.py for why that's safe.
+This dialog does NOT open its own controller connection. It used to, and
+closing it could leave the recorder's connection reading a dead device
+(SDL2 returns the same underlying device for a second open on the same
+index). Frames are pushed in from the recorder's single shared connection
+via on_frame() instead - see MainWindow._open_bindings_dialog.
 """
 from __future__ import annotations
 
 from typing import Optional
 
-from PySide6.QtCore import Qt, QTimer, Signal
+from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
     QDialog,
     QGridLayout,
@@ -31,8 +34,8 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from telemetry_coach.adapters.controller import ControllerAdapter
 from telemetry_coach.bindings import ACTIONS, BindingMap
+from telemetry_coach.models import StandardFrame
 
 ACTION_LABELS = {
     "start_recording": "Start recording",
@@ -40,7 +43,6 @@ ACTION_LABELS = {
     "mark_lap": "Mark lap",
 }
 
-POLL_MS = 33  # ~30Hz - this is a display, not the recording path
 CHIPS_PER_ROW = 4
 
 _CHIP_IDLE = (
@@ -60,10 +62,9 @@ class BindingsDialog(QDialog):
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
         self.setWindowTitle("Controller Bindings")
-        self.resize(480, 440)
+        self.resize(480, 460)
 
         self._bindings = BindingMap.load()
-        self._adapter = ControllerAdapter()
         self._prev_buttons: dict[str, bool] = {}
         self._listening_for: Optional[str] = None
         self._capture_buttons: set[str] = set()
@@ -72,7 +73,7 @@ class BindingsDialog(QDialog):
 
         layout = QVBoxLayout(self)
 
-        self._status_label = QLabel()
+        self._status_label = QLabel("Waiting for controller input…")
         self._status_label.setWordWrap(True)
         layout.addWidget(self._status_label)
 
@@ -103,30 +104,10 @@ class BindingsDialog(QDialog):
         close_btn.clicked.connect(self.accept)
         layout.addWidget(close_btn)
 
-        if self._adapter.discover():
-            self._adapter.connect()
-            self._status_label.setText("Controller connected.")
-        else:
-            self._status_label.setText(
-                "No controller detected. Plug one in and reopen this dialog."
-            )
-
-        self._timer = QTimer(self)
-        self._timer.timeout.connect(self._poll)
-        self._timer.start(POLL_MS)
-
-    def _start_listening(self, action: str) -> None:
-        self._listening_for = action
-        self._capture_buttons = set()
-        self._status_label.setText(
-            f"Press and hold the button(s) for “{ACTION_LABELS[action]}”, then release…"
-        )
-
-    def _poll(self) -> None:
-        frame = self._adapter.read_frame()
-        if frame is None:
+    def on_frame(self, frame: StandardFrame) -> None:
+        """Fed from the recorder's shared controller connection."""
+        if not frame.buttons:
             return
-
         self._update_chips(frame.buttons)
 
         if self._listening_for is not None:
@@ -138,8 +119,17 @@ class BindingsDialog(QDialog):
             elif self._capture_buttons:
                 # Everything's been released - the held-together set is the combo.
                 self._finish_capture(self._listening_for, frozenset(self._capture_buttons))
+        elif not self._chips:
+            self._status_label.setText("Controller connected.")
 
         self._prev_buttons = frame.buttons
+
+    def _start_listening(self, action: str) -> None:
+        self._listening_for = action
+        self._capture_buttons = set()
+        self._status_label.setText(
+            f"Press and hold the button(s) for “{ACTION_LABELS[action]}”, then release…"
+        )
 
     def _update_chips(self, buttons: dict[str, bool]) -> None:
         for name, pressed in buttons.items():
@@ -169,8 +159,3 @@ class BindingsDialog(QDialog):
         self._row_values[action].setText(combo_label)
         self._status_label.setText(f"“{ACTION_LABELS[action]}” is now bound to {combo_label}.")
         self.bindingsChanged.emit()
-
-    def done(self, result: int) -> None:
-        self._timer.stop()
-        self._adapter.disconnect()
-        super().done(result)

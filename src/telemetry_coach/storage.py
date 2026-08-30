@@ -113,6 +113,39 @@ def finalize_lap(
     return frames_path
 
 
+def list_sessions(conn: sqlite3.Connection, limit: int = 100) -> list[sqlite3.Row]:
+    """Every session that produced at least one finished lap, newest first,
+    with lap count and best lap time - what the session picker shows."""
+    conn.row_factory = sqlite3.Row
+    return conn.execute(
+        "SELECT s.*, COUNT(l.id) AS lap_count, MIN(l.duration_ms) AS best_ms "
+        "FROM sessions s JOIN laps l ON l.session_id = s.id "
+        "WHERE l.duration_ms IS NOT NULL "
+        "GROUP BY s.id ORDER BY s.started_at DESC LIMIT ?",
+        (limit,),
+    ).fetchall()
+
+
+def list_laps(conn: sqlite3.Connection, session_id: int) -> list[sqlite3.Row]:
+    """Finished laps for one session, in the order they were driven."""
+    conn.row_factory = sqlite3.Row
+    return conn.execute(
+        "SELECT * FROM laps WHERE session_id = ? AND duration_ms IS NOT NULL "
+        "ORDER BY lap_number ASC",
+        (session_id,),
+    ).fetchall()
+
+
+def best_lap_overall(conn: sqlite3.Connection) -> Optional[sqlite3.Row]:
+    """Fastest finished lap ever recorded - the personal-best ghost
+    reference, and the bar every new lap is measured against."""
+    conn.row_factory = sqlite3.Row
+    return conn.execute(
+        "SELECT * FROM laps WHERE duration_ms IS NOT NULL "
+        "ORDER BY duration_ms ASC LIMIT 1"
+    ).fetchone()
+
+
 def get_lap(conn: sqlite3.Connection, lap_id: int) -> Optional[sqlite3.Row]:
     conn.row_factory = sqlite3.Row
     return conn.execute("SELECT * FROM laps WHERE id = ?", (lap_id,)).fetchone()

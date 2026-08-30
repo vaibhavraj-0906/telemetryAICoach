@@ -199,6 +199,43 @@ def test_request_stop_is_safe_to_call_from_another_thread(tmp_path: Path) -> Non
     assert adapter.disconnect_thread is worker  # shutdown ran on the polling thread, not this one
 
 
+def test_should_continue_false_exits_the_poll_loop(tmp_path: Path) -> None:
+    """The supervising thread uses should_continue() to drop out of polling
+    when the physical device goes away, so it can go back to waiting for a
+    controller instead of spinning forever on a dead handle."""
+    conn = sqlite3.connect(":memory:")
+    conn.executescript(storage.SCHEMA)
+    attached = {"value": True}
+
+    class EndlessAdapter(FakeAdapter):
+        def __init__(self) -> None:
+            super().__init__([])
+            self._t = 0.0
+
+        def read_frame(self):
+            self._t += 0.001
+            return frame(self._t)
+
+    adapter = EndlessAdapter()
+    recorder = Recorder(
+        adapter,
+        TEST_BINDINGS,
+        conn,
+        tmp_path,
+        poll_hz=2000.0,
+        should_continue=lambda: attached["value"],
+    )
+
+    worker = threading.Thread(target=recorder.run_forever)
+    worker.start()
+    time_module.sleep(0.05)
+    attached["value"] = False  # simulate the controller being unplugged
+    worker.join(timeout=2.0)
+
+    assert not worker.is_alive()
+    assert adapter.connected is False  # shutdown still ran on the polling thread
+
+
 def test_lap_started_callback_fires_on_start_and_each_mark_lap(tmp_path: Path) -> None:
     frames = [
         frame(0.0, A=True, X=True),  # lap 1 starts

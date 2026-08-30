@@ -1,8 +1,8 @@
 {
   "x": 60,
   "y": 60,
-  "locked": false,
-  "opacity": 0.9,
+  "locked": true,
+  "opacity": 0.3,
   "visible": {
     "status": true,
     "steering": true,
